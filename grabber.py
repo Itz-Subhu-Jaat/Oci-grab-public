@@ -55,6 +55,50 @@ def throttle_delay(error, fallback=120):
 def capacity_interval():
     return max(90,int(os.getenv('CAPACITY_REPORT_INTERVAL','90')))
 
+def capacity_diagnostic(cloud,path,s):
+    """Opt-in, single bounded sample during an existing launch cooldown."""
+    if os.getenv('CAPACITY_DIAGNOSTIC','0')!='1' or s.get('capacity_diagnostic_done'):
+        return
+    if s.get('pending') or s.get('accepted') or s.get('success'):
+        return
+    # Never sample during a shared rate-limit cooldown.
+    if time.time()<s.get('capacity_next_at',0) and s.get('capacity_error'):
+        return
+    if s.get('next_at',0)-time.time()<65:
+        return
+    s['capacity_diagnostic_done']=True
+    save(path,s)
+    started=time.monotonic()
+    count=0
+    outcome='completed'
+    for n in range(1,7):
+        if STOP or s['next_at']-time.time()<15:
+            outcome='stopped before launch deadline'
+            break
+        try:
+            rows,elapsed=cloud.capacity()
+            count+=1
+            s['capacity_rows']=rows
+            s['capacity_checks']=s.get('capacity_checks',0)+1
+            LOG.info('Diagnostic %s/6 | %.2fs | %s',n,elapsed,rows)
+        except Exception as e:
+            status,msg=describe(e)
+            outcome=f'HTTP {status}' if status else type(e).__name__
+            s['capacity_error']=str(status) if status else type(e).__name__
+            if classify(status,msg)=='rate':
+                delay=throttle_delay(e,120)
+                s['next_at']=max(s['next_at'],time.time()+delay)
+                s['capacity_next_at']=s['next_at']
+            LOG.warning('Capacity diagnostic stopped: %s',msg)
+            break
+        if n<6:
+            wait(10)
+    elapsed=round(time.monotonic()-started,2)
+    s['capacity_next_at']=max(s.get('capacity_next_at',0),time.time()+capacity_interval())
+    s['capacity_diagnostic_result']={'successful':count,'elapsed_seconds':elapsed,'outcome':outcome}
+    save(path,s)
+    report(f'Capacity diagnostic: {count}/6 successful | {elapsed}s | {outcome}. Sample only; not an exact rate limit.')
+
 def describe(e):
     if isinstance(e,oci.exceptions.ServiceError):
         return int(e.status),f'[{e.status} / {e.code}] {e.message} | request-id: {e.request_id}'
@@ -192,6 +236,7 @@ def run(cloud,path,s):
     need_check=True; checked=0
     report(f'Ophelia v8 SDK worker | attempts={s["attempts"]} | base={s["delay"]}s')
     while not STOP:
+        capacity_diagnostic(cloud,path,s)
         while not STOP and s.get('next_at',0)>time.time():
             wait(min(120,max(0,s['next_at']-time.time())))
             if not STOP and s['next_at']>time.time(): save(path,s)

@@ -1,7 +1,7 @@
 import json, tempfile, unittest
 from pathlib import Path
-from grabber import spec, classify, retry, save, Cloud, throttle_delay
-from unittest.mock import Mock
+from grabber import spec, classify, retry, save, Cloud, throttle_delay, capacity_diagnostic
+from unittest.mock import Mock, patch
 import oci
 
 class Tests(unittest.TestCase):
@@ -58,4 +58,13 @@ class Tests(unittest.TestCase):
         self.assertEqual(throttle_delay(e,120),120)
         e.headers={}
         self.assertEqual(throttle_delay(e,120),120)
+    def test_diagnostic_is_opt_in_and_one_shot(self):
+        cloud=Mock()
+        state={'next_at':1000,'capacity_diagnostic_done':True}
+        with patch.dict('os.environ',{'CAPACITY_DIAGNOSTIC':'1'}):
+            capacity_diagnostic(cloud,Mock(),state)
+        cloud.capacity.assert_not_called()
+        with patch.dict('os.environ',{'CAPACITY_DIAGNOSTIC':'0'}):
+            capacity_diagnostic(cloud,Mock(),{'next_at':1000})
+        cloud.capacity.assert_not_called()
 if __name__=='__main__': unittest.main()

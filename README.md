@@ -177,3 +177,6 @@ Never publish a populated `.env`, signing key, webhook or database token. Use le
 ## Support the project
 
 If this helped you recover your data, consider starring the repository. Bug reports and suggestions are welcome; include redacted logs, platform and version details.
+
+### Optional capacity diagnostic
+Set `CAPACITY_DIAGNOSTIC=1` to run a one-time sample of up to six sequential report requests, separated by ten seconds during an existing launch cooldown. Stops on the first API error, honors HTTP 429 cooldown, and persists completion so restarts do not repeat the sample. The result is observed throughput, not a guaranteed rate limit. No parallel calls or automatic escalation. Normal report cadence remains unchanged.
