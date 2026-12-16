@@ -1,4 +1,4 @@
-import json, logging, os, signal, threading, time, uuid
+import json, logging, os, signal, threading, time, uuid, copy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
@@ -14,6 +14,13 @@ class Store:
         self.key=os.environ['SUPABASE_PUBLISHABLE_KEY']
         self.owner=str(uuid.uuid4())
         self.version=None
+        self.io_lock=threading.Lock()
+        self.pending_lock=threading.Lock()
+        self.pending=None
+        self.failure=None
+        self.closed=threading.Event()
+        self.wake=threading.Event()
+        self.writer=None
     def call(self,method,params,data=None):
         req=Request(self.url+'?'+urlencode(params),data=json.dumps(data).encode() if data is not None else None,method=method,headers={'apikey':self.key,'x-ophelia-token':self.token,'Content-Type':'application/json','Prefer':'return=representation'})
         with urlopen(req,timeout=15) as response:
@@ -29,17 +36,52 @@ class Store:
         if not rows: return None
         self.version=v+1
         return s
+    def check(self):
+        if self.failure is not None:
+            raise RuntimeError('Background state checkpoint failed') from self.failure
+    def checkpoint(self,s):
+        self.check()
+        with self.pending_lock:
+            self.pending=copy.deepcopy(s)
+        self.wake.set()
+    def start_writer(self):
+        self.writer=threading.Thread(target=self.write_loop,daemon=True)
+        self.writer.start()
+    def write_loop(self):
+        while not self.closed.is_set():
+            self.wake.wait(1)
+            self.wake.clear()
+            if self.closed.is_set(): return
+            try:
+                with self.io_lock:
+                    with self.pending_lock:
+                        s=self.pending
+                        self.pending=None
+                    if s is not None: self._persist(s)
+            except Exception as ex:
+                self.failure=ex
+                return
     def persist(self,s):
+        with self.io_lock:
+            self.check()
+            with self.pending_lock:
+                self.pending=None
+            self._persist(copy.deepcopy(s))
+    def _persist(self,s):
         if self.version is None: raise RuntimeError('No worker lease')
         v=self.version
         rows=self.call('PATCH',{'id':'eq.1','owner':'eq.'+self.owner,'version':'eq.'+str(v),'lease_until':'gt.'+str(time.time())},{'version':v+1,'lease_until':time.time()+600,'state':s})
         if len(rows)!=1: raise RuntimeError('Worker lease lost; stopping')
         self.version=v+1
-        STATUS.update(phase='success' if s.get('success') else 'accepted' if s.get('accepted') else 'running',attempts=s['attempts'],next_at=s.get('next_at',0),capacity_checks=s.get('capacity_checks',0),capacity=s.get('capacity_rows',[]),capacity_error=s.get('capacity_error'),capacity_diagnostic={k:v for k,v in s.get('capacity_staged_v1',{}).items() if k in ('stage','sent','results','done','outcome')})
+        STATUS.update(phase='success' if s.get('success') else 'accepted' if s.get('accepted') else 'running',attempts=s['attempts'],next_at=s.get('next_at',0),capacity_checks=s.get('capacity_checks',0),capacity=s.get('capacity_rows',[]),capacity_error=s.get('capacity_error'),capacity_delay=s.get('capacity_delay'),capacity_attempts=s.get('capacity_attempts',0),capacity_diagnostic={k:v for k,v in s.get('capacity_staged_v1',{}).items() if k in ('stage','sent','results','done','outcome')})
     def release(self):
-        if self.version is not None:
-            self.call('PATCH',{'id':'eq.1','owner':'eq.'+self.owner,'version':'eq.'+str(self.version)},{'version':self.version+1,'lease_until':0,'owner':None})
-            self.version=None
+        self.closed.set()
+        self.wake.set()
+        if self.writer: self.writer.join(timeout=20)
+        with self.io_lock:
+            if self.version is not None:
+                self.call('PATCH',{'id':'eq.1','owner':'eq.'+self.owner,'version':'eq.'+str(self.version)},{'version':self.version+1,'lease_until':0,'owner':None})
+                self.version=None
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -63,14 +105,10 @@ def worker():
                 STATUS['phase']='waiting_for_lease'
                 grabber.wait(60); continue
             store.persist(s)
+            store.start_writer()
             d,cfg=grabber.load_settings()
-            # Renew and verify ownership before every launch, even after long preflight.
+            # grabber synchronously persists the retry token under the lease before each launch.
             cloud=grabber.Cloud(d,cfg)
-            original=cloud.launch
-            def launch(p):
-                store.persist(s)
-                return original(p)
-            cloud.launch=launch
             grabber.run(cloud,store,s)
             if s.get('success'):
                 STATUS['phase']='success'; return

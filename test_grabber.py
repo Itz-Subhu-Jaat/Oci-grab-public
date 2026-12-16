@@ -98,4 +98,20 @@ class Tests(unittest.TestCase):
         self.assertTrue(s['capacity_staged_v1']['done'])
         self.assertEqual(s['capacity_staged_v1']['outcome'],'HTTP 429')
         self.assertEqual(s['next_at'],1180.0)
+    def test_live_shape_selection(self):
+        from grabber import available_spec
+        self.assertIsNone(available_spec([dict(ocpus=1,ram=6,status='OUT_OF_HOST_CAPACITY',count=None)]))
+        self.assertIsNone(available_spec([dict(ocpus=2,ram=12,status='AVAILABLE',count=0)]))
+        self.assertIsNone(available_spec([dict(ocpus=4,ram=24,status='AVAILABLE',count=1)]))
+        self.assertEqual(available_spec([dict(ocpus=1,ram=6,status='AVAILABLE',count=None),dict(ocpus=2,ram=12,status='AVAILABLE',count=1)]),(2,12))
+    def test_live_throttle_preserves_cooldown(self):
+        import grabber
+        e=Mock(); e.headers={'Retry-After':'300'}
+        s={'capacity_delay':0.5,'next_at':1090}
+        with patch.dict('os.environ',{'CAPACITY_LIVE_DELAY':'0.5'}), patch.object(grabber.time,'time',return_value=1000), patch.object(grabber.random,'randint',return_value=0):
+            self.assertEqual(grabber.live_throttle(s,e),300)
+            self.assertEqual(s['capacity_delay'],1.0)
+            self.assertEqual(s['oci_cooldown_until'],1300)
+            self.assertEqual(s['next_at'],1300)
+            self.assertEqual(s['capacity_next_at'],1300)
 if __name__=='__main__': unittest.main()

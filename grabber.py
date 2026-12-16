@@ -1,4 +1,4 @@
-import base64, fcntl, json, logging, os, random, re, signal, time, uuid
+import base64, fcntl, json, logging, os, random, re, signal, time, uuid, queue, threading
 from pathlib import Path
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -315,7 +315,7 @@ def record(s,path,i,p):
     s['accepted']={'id':i.id,'spec':f"{p['ocpu']} OCPU / {p['ram']} GB" if p else 'existing A1','restored':stamp()}
     s.pop('pending',None); save(path,s)
 
-def run(cloud,path,s):
+def run_legacy(cloud,path,s):
     need_check=True; checked=0
     report(f'Ophelia v9 SDK worker | attempts={s["attempts"]} | base={s["delay"]}s')
     while not STOP:
@@ -442,6 +442,225 @@ def run(cloud,path,s):
             report(('@everyone ' if ping else '')+f'{label} | {msg} | retry in {delay}s',ping)
             s['next_at']=time.time()+delay; save(path,s)
     return 0
+
+# Live monitoring: one sequential read at a time, separate launch cooldown.
+# A short diagnostic does not establish a sustained production quota.
+def live_base():
+    return max(0.5,float(os.getenv('CAPACITY_LIVE_DELAY','10')))
+
+def available_spec(rows):
+    allowed={(1,6),(2,12)}
+    choices=[(int(x['ocpus']),int(x['ram'])) for x in rows
+             if x.get('status')=='AVAILABLE' and (x.get('ocpus'),x.get('ram')) in allowed
+             and x.get('count')!=0]
+    return max(choices,default=None)
+
+def background_checkpoint(path,s):
+    if hasattr(path,'checkpoint'): path.checkpoint(s)
+    else: save(path,s)
+
+class NoticeQueue:
+    def __init__(self):
+        self.q=queue.Queue(maxsize=8)
+        threading.Thread(target=self.work,daemon=True).start()
+    def work(self):
+        while not STOP:
+            try: msg=self.q.get(timeout=1)
+            except queue.Empty: continue
+            try: report(msg)
+            except Exception: LOG.warning('Notification failed')
+            finally: self.q.task_done()
+    def send(self,msg):
+        LOG.info('%s',msg)
+        try: self.q.put_nowait(msg)
+        except queue.Full: LOG.warning('Notification queue full; see logs')
+
+def live_throttle(s,e):
+    s['capacity_delay']=max(live_base(),float(s.get('capacity_delay',live_base())))+0.5
+    s['rate_streak']=min(8,int(s.get('rate_streak',0))+1)
+    pause=throttle_delay(e,min(1800,120*2**(s['rate_streak']-1))+random.randint(0,5))
+    s['oci_cooldown_until']=max(s.get('oci_cooldown_until',0),time.time()+pause)
+    s['next_at']=max(s.get('next_at',0),s['oci_cooldown_until'])
+    s['capacity_next_at']=s['oci_cooldown_until']
+    return pause
+
+def run_live(cloud,path,s):
+    # Migrate existing state, preserving retry token, counters, accepted instance and cooldown.
+    for k in ('capacity_diagnostic_result','capacity_diagnostic_done','capacity_staged_v1',
+              'capacity_notified_at','capacity_backoff'):
+        s.pop(k,None)
+    s['capacity_delay']=max(live_base(),float(s.get('capacity_delay',live_base())))
+    s['delay']=max(90,s.get('delay',90))
+    s['capacity_checks']=int(s.get('capacity_checks',0))
+    s['capacity_attempts']=max(s['capacity_checks'],int(s.get('capacity_attempts',0)))
+    s['capacity_next_at']=max(s.get('oci_cooldown_until',0),s.get('capacity_next_at',0) if s.get('capacity_error') else 0)
+    save(path,s)
+    notices=NoticeQueue()
+    heartbeat=max(300,int(os.getenv('HEARTBEAT_INTERVAL','600')))
+    notices.send(f'Ophelia v10 | launches={s["attempts"]} | capacity checks={s["capacity_checks"]} | poll gap={s["capacity_delay"]}s')
+    checkpoint_at=time.monotonic()+60
+    heartbeat_at=time.monotonic()+heartbeat
+    checked=0
+    need_check=True
+    was_available=False
+    while not STOP:
+        if hasattr(path,'check'): path.check()
+        now=time.time()
+        if time.monotonic()>=checkpoint_at:
+            background_checkpoint(path,s)
+            checkpoint_at=time.monotonic()+60
+        if time.monotonic()>=heartbeat_at:
+            notices.send(f'Online | capacity checks={s["capacity_checks"]} | launch attempts={s["attempts"]} | poll gap={s["capacity_delay"]}s')
+            heartbeat_at=time.monotonic()+heartbeat
+        if s.get('success'):
+            x=s['success']
+            if not x.get('notified'):
+                if report(f'@everyone A1 RUNNING | {x["spec"]} | instance: {x["id"]} | IP: {x["ip"] or "pending; see OCI Console"}',True):
+                    x['notified']=True
+                    save(path,s)
+                else:
+                    wait(120)
+                    continue
+            return 0
+        if now<s.get('oci_cooldown_until',0):
+            wait(min(10,s['oci_cooldown_until']-now))
+            continue
+        if s.get('accepted'):
+            a=s['accepted']
+            try:
+                i=cloud.c.get_instance(a['id']).data
+                if i.lifecycle_state=='RUNNING':
+                    try: ip=cloud.public_ip(i.id)
+                    except Exception: ip=''
+                    s['success']={**a,'ip':ip,'notified':False}
+                    s.pop('accepted',None)
+                    save(path,s)
+                    continue
+                if i.lifecycle_state in ('TERMINATING','TERMINATED'):
+                    s.pop('accepted',None)
+                    save(path,s)
+                    need_check=True
+                else:
+                    wait(30)
+                    continue
+            except Exception as ex:
+                status,msg=describe(ex)
+                if classify(status,msg)=='rate':
+                    pause=live_throttle(s,ex)
+                    save(path,s)
+                    notices.send(f'OCI rate limited during instance status | cooldown {pause:.0f}s')
+                else:
+                    LOG.warning('Instance status: %s',msg)
+                    wait(60)
+                continue
+        p=s.get('pending')
+        # A pending token always gets reconciled; it cannot be replaced by a fresh token blindly.
+        if p and now<s.get('next_at',0):
+            wait(min(10,s['next_at']-now))
+            continue
+        if need_check or p or time.monotonic()-checked>=1800:
+            try:
+                result,inst=cloud.inspect(p)
+                if result=='found':
+                    record(s,path,inst,p)
+                    continue
+                if result!='clear':
+                    LOG.info('Boot volume/instance busy; no launch')
+                    wait(60)
+                    continue
+                if not s.get('backup_checked'):
+                    LOG.info('Backup check: %s existing usable/in-progress backups',cloud.backup_count())
+                    s['backup_checked']=True
+                    save(path,s)
+                if p and time.time()-p['created']>=23*3600:
+                    s.pop('pending',None)
+                    save(path,s)
+                    p=None
+                need_check=False
+                checked=time.monotonic()
+            except Exception as ex:
+                status,msg=describe(ex)
+                if classify(status,msg)=='rate':
+                    pause=live_throttle(s,ex)
+                    save(path,s)
+                    notices.send(f'OCI preflight rate limited | cooldown {pause:.0f}s')
+                else:
+                    LOG.warning('Preflight: %s',msg)
+                    wait(60)
+                continue
+        now=time.time()
+        if now<s.get('capacity_next_at',0):
+            wait(min(5,s['capacity_next_at']-now))
+            continue
+        try:
+            s['capacity_attempts']+=1
+            rows,elapsed=cloud.capacity()
+            s['capacity_checks']+=1
+            s['capacity_rows']=rows
+            s['capacity_error']=None
+            s['rate_streak']=0
+            s['capacity_next_at']=time.time()+s['capacity_delay']
+        except Exception as ex:
+            status,msg=describe(ex)
+            s['capacity_error']=str(status) if status else type(ex).__name__
+            if classify(status,msg)=='rate':
+                pause=live_throttle(s,ex)
+                save(path,s)
+                notices.send(f'Capacity HTTP 429 | cooldown {pause:.0f}s | new poll gap {s["capacity_delay"]}s')
+            else:
+                s['capacity_next_at']=time.time()+120
+                LOG.warning('Capacity error: %s',msg)
+                background_checkpoint(path,s)
+            continue
+        chosen=available_spec(rows)
+        if chosen and not was_available:
+            notices.send(f'A1 capacity detected | {chosen[0]} OCPU / {chosen[1]} GB | launch cooldown remaining {max(0,s.get("next_at",0)-time.time()):.1f}s')
+        was_available=bool(chosen)
+        if not chosen or time.time()<s.get('next_at',0):
+            continue
+        if p and (p['ocpu'],p['ram'])!=chosen:
+            # Reuse an unresolved token only for its original shape.
+            if not any(x.get('status')=='AVAILABLE' and (x.get('ocpus'),x.get('ram'))==(p['ocpu'],p['ram']) and x.get('count')!=0 for x in rows):
+                continue
+            chosen=(p['ocpu'],p['ram'])
+        if not p:
+            p={'token':str(uuid.uuid4()),'ocpu':chosen[0],'ram':chosen[1],'created':time.time(),'uncertain':False}
+        s['attempts']+=1
+        s['pending']=p
+        # Mandatory durable write before the mutating API call. No per-poll DB writes.
+        s['next_at']=time.time()+90
+        save(path,s)
+        if STOP: break
+        label=f'Try #{s["attempts"]} ({p["ocpu"]} OCPU / {p["ram"]} GB)'
+        try:
+            i=cloud.launch(p)
+            if not i.id: raise RuntimeError('Launch returned no instance ID')
+            record(s,path,i,p)
+            notices.send(label+' | launch accepted; waiting for RUNNING')
+        except Exception as ex:
+            status,msg=describe(ex)
+            kind=classify(status,msg)
+            if kind=='uncertain':
+                p['uncertain']=True
+                need_check=True
+            elif not p.get('uncertain'):
+                s.pop('pending',None)
+            if kind in ('auth','attached'): need_check=True
+            if kind=='rate':
+                pause=live_throttle(s,ex)
+                notices.send(f'Launch rate limited | cooldown {pause:.0f}s | poll gap {s["capacity_delay"]}s')
+            else:
+                pause=max(90,retry(s,kind,random.randint(0,5)))
+            s['next_at']=max(s.get('next_at',0),time.time()+pause)
+            save(path,s)
+            LOG.info('%s | %s | launch cooldown %.0fs',label,msg,pause)
+    save(path,s)
+    return 0
+
+def run(cloud,path,s):
+    if os.getenv('CAPACITY_MODE','live')=='legacy':
+        return run_legacy(cloud,path,s)
+    return run_live(cloud,path,s)
 
 def main():
     os.umask(0o077)
