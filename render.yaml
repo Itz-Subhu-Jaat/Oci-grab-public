@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: oci-recovery
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: OCI_REGION
+        sync: false
+      - key: OCI_AVAILABILITY_DOMAIN
+        sync: false
+      - key: OCI_TENANCY
+        sync: false
+      - key: OCI_USER
+        sync: false
+      - key: OCI_FINGERPRINT
+        sync: false
+      - key: OCI_BOOT_VOLUME
+        sync: false
+      - key: OCI_SUBNET
+        sync: false
+      - key: OCI_NAME
+        value: oci-recovery
+      - key: OCI_PRIVATE_KEY_B64
+        sync: false
+      - key: DISCORD_WEBHOOK
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: OPHELIA_DB_TOKEN
+        sync: false
+      - key: INITIAL_ATTEMPTS
+        value: "0"
+      - key: INITIAL_DELAY
+        value: "90"

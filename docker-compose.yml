@@ -1,0 +1,9 @@
+services:
+  oci-recovery:
+    build: .
+    env_file: .env
+    environment:
+      PORT: "10000"
+    ports:
+      - "127.0.0.1:10000:10000"
+    restart: unless-stopped

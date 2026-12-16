@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+*.pem
+*.key
+state/
+__pycache__/
+
+*.env
+setup.local.sql

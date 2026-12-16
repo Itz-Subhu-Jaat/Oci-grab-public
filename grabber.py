@@ -1,0 +1,258 @@
+import base64, fcntl, json, logging, os, random, re, signal, time, uuid
+from pathlib import Path
+from datetime import datetime, timezone
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+import oci
+
+logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(message)s')
+LOG=logging.getLogger('ophelia')
+ACTIVE={'PROVISIONING','STARTING','RUNNING','STOPPING','STOPPED','CREATING','MOVING'}
+ATTACHED={'ATTACHING','ATTACHED','DETACHING'}
+STOP=False
+
+def stop(*_):
+    global STOP
+    STOP=True
+
+def wait(seconds):
+    until=time.monotonic()+max(0,seconds)
+    while not STOP and time.monotonic()<until:
+        time.sleep(min(1,max(0,until-time.monotonic())))
+
+def spec(n):
+    c=2 if n%12==0 else 1
+    return c,c*6
+
+def classify(status,message):
+    m=message.lower()
+    if status==429 or 'toomanyrequests' in m or 'throttl' in m: return 'rate'
+    if any(x in m for x in ('out of host capacity','outofhostcapacity','insufficient capacity')): return 'capacity'
+    if re.search(r'quotaexceeded|limitexceeded|quota.*exceed|limit.*exceed|service limit',m): return 'quota'
+    if re.search(r'alreadyattached|attached to|volume.*attached|attached.*volume',m): return 'attached'
+    if status in (401,403,404): return 'auth'
+    if status is None or status>=500: return 'uncertain'
+    return 'other'
+
+def retry(s,kind,jitter):
+    if kind=='rate':
+        s['delay']=min(90,s['delay']+5)
+        return 90+jitter
+    return (max(120,s['delay']) if kind in ('quota','auth','attached','preflight') else s['delay'])+jitter
+
+def describe(e):
+    if isinstance(e,oci.exceptions.ServiceError):
+        return int(e.status),f'[{e.status} / {e.code}] {e.message} | request-id: {e.request_id}'
+    return None,f'{type(e).__name__}: {str(e)}'
+
+def save(path,s):
+    if hasattr(path, 'persist'):
+        path.persist(s)
+        return
+    tmp=path.with_suffix('.tmp')
+    with tmp.open('w') as f:
+        json.dump(s,f,indent=2); f.flush(); os.fsync(f.fileno())
+    os.replace(tmp,path)
+    fd=os.open(path.parent,os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+def stamp():
+    return datetime.now(timezone.utc).isoformat()
+
+def load_settings():
+    d=json.loads(Path(__file__).with_name('settings.json').read_text())
+    for k in d:
+        d[k]=os.getenv('OCI_'+k.upper(),d[k])
+    missing=[k for k,v in d.items() if not v]
+    if missing: raise ValueError('Missing OCI settings: '+', '.join(missing))
+    key=os.getenv('OCI_PRIVATE_KEY','').strip()
+    if not key and os.getenv('OCI_PRIVATE_KEY_B64'):
+        key=base64.b64decode(os.environ['OCI_PRIVATE_KEY_B64'],validate=True).decode()
+    key=key.replace('\\n','\n')
+    if 'PRIVATE KEY-----' not in key: raise ValueError('Set OCI_PRIVATE_KEY_B64 or OCI_PRIVATE_KEY in environment')
+    cfg={k:d[k] for k in ('region','tenancy','user','fingerprint')}
+    cfg['key_content']=key
+    if os.getenv('OCI_KEY_PASSPHRASE'): cfg['pass_phrase']=os.environ['OCI_KEY_PASSPHRASE']
+    oci.config.validate_config(cfg)
+    return d,cfg
+
+def report(msg,ping=False):
+    LOG.info('%s',msg)
+    url=os.getenv('DISCORD_WEBHOOK','').strip()
+    if not url: return True
+    for i in range(0,len(msg),1850):
+        body=json.dumps({'content':msg[i:i+1850],'allowed_mentions':{'parse':['everyone'] if ping and i==0 else []}}).encode()
+        delivered=False
+        for _ in range(2):
+            try:
+                with urlopen(Request(url,data=body,headers={'Content-Type':'application/json','User-Agent':'OpheliaRecovery/6'},method='POST'),timeout=10) as r:
+                    delivered=r.status in (200,204)
+                if delivered: break
+            except HTTPError as e:
+                LOG.warning('Discord HTTP %s',e.code)
+                if e.code==429:
+                    try: wait(min(60,max(1,float(e.headers.get('Retry-After','2')))))
+                    except ValueError: wait(2)
+                elif e.code>=500: wait(3)
+                else: break
+            except Exception as e:
+                LOG.warning('Discord delivery failed: %s',type(e).__name__); wait(3)
+        if not delivered: return False
+    return True
+
+class Cloud:
+    def __init__(self,d,cfg):
+        self.d=d
+        kw=dict(timeout=(8,25),retry_strategy=oci.retry.NoneRetryStrategy())
+        self.c=oci.core.ComputeClient(cfg,**kw)
+        self.b=oci.core.BlockstorageClient(cfg,**kw)
+        self.v=oci.core.VirtualNetworkClient(cfg,**kw)
+    def pages(self,fn,*a,**k):
+        page=None
+        while True:
+            r=fn(*a,**k,**({'page':page} if page else {}))
+            yield from r.data or []
+            page=r.next_page
+            if not page: return
+    def inspect(self,p):
+        d=self.d
+        vol=self.b.get_boot_volume(d['boot_volume']).data
+        for a in self.pages(self.c.list_boot_volume_attachments,d['availability_domain'],d['tenancy'],boot_volume_id=d['boot_volume']):
+            if a.lifecycle_state not in ATTACHED: continue
+            inst=self.c.get_instance(a.instance_id).data
+            if inst.lifecycle_state in ACTIVE and inst.shape=='VM.Standard.A1.Flex' and (inst.display_name==d['name'] or (p and (inst.freeform_tags or {}).get('ophelia-attempt')==p['token'])):
+                return 'found',inst
+            return 'busy',None
+        for inst in self.pages(self.c.list_instances,d['tenancy'],display_name=d['name']):
+            if inst.lifecycle_state not in ACTIVE: continue
+            if p and (inst.freeform_tags or {}).get('ophelia-attempt')==p['token']:
+                return 'found',inst
+            return 'busy',None
+        return ('clear' if vol.lifecycle_state=='AVAILABLE' else 'busy'),None
+    def backup_count(self):
+        return sum(b.lifecycle_state in ('AVAILABLE','CREATING','REQUEST_RECEIVED') for b in self.pages(self.b.list_boot_volume_backups,self.d['tenancy'],boot_volume_id=self.d['boot_volume']))
+    def launch(self,p):
+        d=self.d; m=oci.core.models
+        details=m.LaunchInstanceDetails(
+            availability_domain=d['availability_domain'],compartment_id=d['tenancy'],shape='VM.Standard.A1.Flex',
+            shape_config=m.LaunchInstanceShapeConfigDetails(ocpus=p['ocpu'],memory_in_gbs=p['ram']),
+            source_details=m.InstanceSourceViaBootVolumeDetails(boot_volume_id=d['boot_volume']),
+            create_vnic_details=m.CreateVnicDetails(subnet_id=d['subnet'],assign_public_ip=True),
+            display_name=d['name'],freeform_tags={'ophelia-attempt':p['token']})
+        return self.c.launch_instance(details,opc_retry_token=p['token'],retry_strategy=oci.retry.NoneRetryStrategy()).data
+    def public_ip(self,i):
+        for a in self.pages(self.c.list_vnic_attachments,self.d['tenancy'],instance_id=i):
+            if a.lifecycle_state=='ATTACHED' and a.vnic_id:
+                v=self.v.get_vnic(a.vnic_id).data
+                if v.public_ip: return v.public_ip
+        return ''
+
+def record(s,path,i,p):
+    s['accepted']={'id':i.id,'spec':f"{p['ocpu']} OCPU / {p['ram']} GB" if p else 'existing A1','restored':stamp()}
+    s.pop('pending',None); save(path,s)
+
+def run(cloud,path,s):
+    need_check=True; checked=0
+    report(f'Ophelia v7 SDK worker | attempts={s["attempts"]} | base={s["delay"]}s')
+    while not STOP:
+        wait(max(0,s.get('next_at',0)-time.time()))
+        if STOP: break
+        if s.get('success'):
+            x=s['success']
+            if not x.get('notified'):
+                if report(f'@everyone A1 RUNNING | {x["spec"]} | instance: {x["id"]} | IP: {x["ip"] or "pending; see OCI Console"}',True):
+                    x['notified']=True; save(path,s)
+                else: wait(120); continue
+            LOG.info('SUCCESS recorded. No more launch requests.')
+            return 0
+        if s.get('accepted'):
+            a=s['accepted']
+            try:
+                i=cloud.c.get_instance(a['id']).data
+                if i.lifecycle_state=='RUNNING':
+                    # No new launch even if public IP lookup temporarily fails.
+                    ip=cloud.public_ip(i.id)
+                    s['success']={**a,'ip':ip,'notified':False}
+                    s.pop('accepted',None); s['next_at']=0; save(path,s); continue
+                if i.lifecycle_state in ('TERMINATING','TERMINATED'):
+                    s.pop('accepted',None); save(path,s); need_check=True
+                else:
+                    LOG.info('Instance %s: %s; waiting',i.id,i.lifecycle_state)
+                    wait(60); continue
+            except Exception as e:
+                _,msg=describe(e); report('Accepted instance check: '+msg); wait(90); continue
+        p=s.get('pending')
+        if need_check or p or time.monotonic()-checked>=1800:
+            try:
+                result,inst=cloud.inspect(p)
+                if result=='found':
+                    record(s,path,inst,p); continue
+                if result!='clear':
+                    LOG.info('Boot volume/instance busy; rechecking without launching.')
+                    wait(120); continue
+                need_check=False; checked=time.monotonic()
+                if not s.get('backup_checked'):
+                    count=cloud.backup_count()
+                    report(f'Backup check: {count} existing usable/in-progress backups. No backup will be deleted or created automatically.')
+                    s['backup_checked']=True; save(path,s)
+                if p and time.time()-p['created']>=23*3600:
+                    LOG.info('Old token reconciled after successful checks; starting a fresh request.')
+                    s.pop('pending',None); save(path,s); p=None
+            except Exception as e:
+                status,msg=describe(e); kind=classify(status,msg)
+                delay=retry(s,'rate' if kind=='rate' else 'preflight',random.randint(0,5))
+                report(f'Preflight: {msg} | retry in {delay}s')
+                s['next_at']=time.time()+delay; save(path,s); need_check=True; continue
+        s['attempts']+=1; n=s['attempts']
+        if not p:
+            c,r=spec(n)
+            p={'token':str(uuid.uuid4()),'ocpu':c,'ram':r,'created':time.time(),'uncertain':False}
+        s['pending']=p; save(path,s)
+        label=f'Try #{n} ({p["ocpu"]} OCPU / {p["ram"]} GB, base {s["delay"]}s)'
+        LOG.info('%s',label)
+        try:
+            i=cloud.launch(p)
+            if not i.id: raise RuntimeError('Launch returned no instance ID')
+            record(s,path,i,p); report(label+' | launch accepted; waiting for RUNNING')
+            continue
+        except Exception as e:
+            status,msg=describe(e); kind=classify(status,msg)
+            if kind=='uncertain':
+                p['uncertain']=True; need_check=True
+            elif not p.get('uncertain'):
+                s.pop('pending',None)
+            if kind in ('auth','attached'): need_check=True
+            delay=retry(s,kind,random.randint(0,5))
+            ping=kind=='quota' and not s.get('quota_alerted')
+            if ping: s['quota_alerted']=True
+            report(('@everyone ' if ping else '')+f'{label} | {msg} | retry in {delay}s',ping)
+            s['next_at']=time.time()+delay; save(path,s)
+    return 0
+
+def main():
+    os.umask(0o077)
+    for sig in (signal.SIGTERM,signal.SIGINT): signal.signal(sig,stop)
+    mount=os.getenv('RAILWAY_VOLUME_MOUNT_PATH')
+    if not mount and os.getenv('RAILWAY_SERVICE_ID'):
+        LOG.error('Attach a Railway persistent Volume at /data before starting (protects retry tokens across redeployments).')
+        return 2
+    root=Path(mount or os.getenv('STATE_DIR','state')); root.mkdir(parents=True,exist_ok=True)
+    path=root/'state.json'
+    with (root/'worker.lock').open('a') as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            LOG.error('Another worker is active; not launching.'); return 1
+        s=json.loads(path.read_text()) if path.exists() else {'attempts':max(0,int(os.getenv('INITIAL_ATTEMPTS','0'))),'delay':max(65,min(90,int(os.getenv('INITIAL_DELAY','90')))),'next_at':0}
+        save(path,s)
+        try:
+            d,cfg=load_settings()
+            return run(Cloud(d,cfg),path,s)
+        except Exception as e:
+            LOG.error('Worker initialization failed: %s',type(e).__name__)
+            # Do not print secrets or SDK config.
+            if isinstance(e,ValueError): LOG.error('Check OCI private key/config and state variables.')
+            return 1
+
+if __name__=='__main__':
+    raise SystemExit(main())

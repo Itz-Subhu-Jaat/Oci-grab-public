@@ -1,0 +1,10 @@
+{
+  "region": "",
+  "availability_domain": "",
+  "tenancy": "",
+  "user": "",
+  "fingerprint": "",
+  "boot_volume": "",
+  "subnet": "",
+  "name": "oci-recovery"
+}
