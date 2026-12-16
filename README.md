@@ -180,3 +180,6 @@ If this helped you recover your data, consider starring the repository. Bug repo
 
 ### Optional capacity diagnostic
 Set `CAPACITY_DIAGNOSTIC=1` to run a one-time sample of up to six sequential report requests, separated by ten seconds during an existing launch cooldown. Stops on the first API error, honors HTTP 429 cooldown, and persists completion so restarts do not repeat the sample. The result is observed throughput, not a guaranteed rate limit. No parallel calls or automatic escalation. Normal report cadence remains unchanged.
+
+### Optional staged capacity diagnostic
+Set `CAPACITY_STAGED_DIAGNOSTIC=1` to opt into a single bounded sequential sample: up to 50 successful reports at each of 5, 4, 3, 2 and 1 second post-response gaps (maximum 250 requests total). Progress persists across launch cooldown windows and restarts. Normal launch cooldown remains in effect; regular capacity reports are suppressed during the sample. Requests are not parallel; database persistence, network latency and launch windows increase actual spacing. A 429 or other API error ends the sample; 429 honors Retry-After and applies a shared OCI cooldown. A successful stage is not proof of a sustained quota. Disable the variable to stop further sampling. Keep this diagnostic off unless your provider permits the test.

@@ -35,7 +35,7 @@ class Store:
         rows=self.call('PATCH',{'id':'eq.1','owner':'eq.'+self.owner,'version':'eq.'+str(v),'lease_until':'gt.'+str(time.time())},{'version':v+1,'lease_until':time.time()+600,'state':s})
         if len(rows)!=1: raise RuntimeError('Worker lease lost; stopping')
         self.version=v+1
-        STATUS.update(phase='success' if s.get('success') else 'accepted' if s.get('accepted') else 'running',attempts=s['attempts'],next_at=s.get('next_at',0),capacity_checks=s.get('capacity_checks',0),capacity=s.get('capacity_rows',[]),capacity_error=s.get('capacity_error'))
+        STATUS.update(phase='success' if s.get('success') else 'accepted' if s.get('accepted') else 'running',attempts=s['attempts'],next_at=s.get('next_at',0),capacity_checks=s.get('capacity_checks',0),capacity=s.get('capacity_rows',[]),capacity_error=s.get('capacity_error'),capacity_diagnostic={k:v for k,v in s.get('capacity_staged_v1',{}).items() if k in ('stage','sent','results','done','outcome')})
     def release(self):
         if self.version is not None:
             self.call('PATCH',{'id':'eq.1','owner':'eq.'+self.owner,'version':'eq.'+str(self.version)},{'version':self.version+1,'lease_until':0,'owner':None})

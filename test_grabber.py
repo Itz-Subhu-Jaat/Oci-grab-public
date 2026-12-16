@@ -1,6 +1,6 @@
 import json, tempfile, unittest
 from pathlib import Path
-from grabber import spec, classify, retry, save, Cloud, throttle_delay, capacity_diagnostic
+from grabber import spec, classify, retry, save, Cloud, throttle_delay, capacity_diagnostic, capacity_staged_diagnostic, STAGED_GAPS, STAGED_COUNT
 from unittest.mock import Mock, patch
 import oci
 
@@ -67,4 +67,35 @@ class Tests(unittest.TestCase):
         with patch.dict('os.environ',{'CAPACITY_DIAGNOSTIC':'0'}):
             capacity_diagnostic(cloud,Mock(),{'next_at':1000})
         cloud.capacity.assert_not_called()
+    def test_staged_diagnostic_all_stages(self):
+        import grabber
+        clock=[1000.0]
+        cloud=Mock()
+        cloud.capacity.return_value=([dict(ocpus=1,ram=6,status='OUT_OF_HOST_CAPACITY',count=None)],0.6)
+        s={'next_at':0}
+        with patch.dict('os.environ',{'CAPACITY_STAGED_DIAGNOSTIC':'1'}), patch.object(grabber,'time') as tm, patch.object(grabber,'wait',side_effect=lambda n: clock.__setitem__(0,clock[0]+n)), patch.object(grabber,'save'), patch.object(grabber,'report'), patch.object(grabber,'STOP',False):
+            tm.time.side_effect=lambda: clock[0]
+            for _ in range(100):
+                s['next_at']=clock[0]+90
+                capacity_staged_diagnostic(cloud,Mock(),s)
+                if s.get('capacity_staged_v1',{}).get('done'): break
+                clock[0]=s['next_at']
+        d=s['capacity_staged_v1']
+        self.assertTrue(d['done'])
+        self.assertEqual(d['outcome'],'completed all stages')
+        self.assertEqual(d['sent'],250)
+        self.assertEqual(cloud.capacity.call_count,250)
+        self.assertEqual([d['results'][str(g)]['ok'] for g in STAGED_GAPS],[STAGED_COUNT]*5)
+    def test_staged_stops_on_429(self):
+        import grabber
+        cloud=Mock()
+        cloud.capacity.side_effect=oci.exceptions.ServiceError(429,'TooManyRequests',{'retry-after':'180'},'throttled')
+        s={'next_at':1090.0}
+        with patch.dict('os.environ',{'CAPACITY_STAGED_DIAGNOSTIC':'1'}), patch.object(grabber.time,'time',return_value=1000.0), patch.object(grabber,'save'), patch.object(grabber,'report'), patch.object(grabber,'STOP',False):
+            capacity_staged_diagnostic(cloud,Mock(),s)
+            capacity_staged_diagnostic(cloud,Mock(),s)
+        self.assertEqual(cloud.capacity.call_count,1)
+        self.assertTrue(s['capacity_staged_v1']['done'])
+        self.assertEqual(s['capacity_staged_v1']['outcome'],'HTTP 429')
+        self.assertEqual(s['next_at'],1180.0)
 if __name__=='__main__': unittest.main()

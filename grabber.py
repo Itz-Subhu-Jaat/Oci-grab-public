@@ -99,6 +99,89 @@ def capacity_diagnostic(cloud,path,s):
     save(path,s)
     report(f'Capacity diagnostic: {count}/6 successful | {elapsed}s | {outcome}. Sample only; not an exact rate limit.')
 
+STAGED_GAPS=(5,4,3,2,1)
+STAGED_COUNT=50
+
+def staged_enabled(s):
+    return os.getenv('CAPACITY_STAGED_DIAGNOSTIC','0')=='1' and not s.get('capacity_staged_v1',{}).get('done')
+
+def staged_stop(path,s,outcome,error=None):
+    d=s.get('capacity_staged_v1')
+    if not d or d.get('done'): return
+    d.update(done=True,outcome=outcome,inflight=False,finished_at=time.time())
+    if error is not None: d['error']=error
+    s['capacity_next_at']=max(s.get('capacity_next_at',0),time.time()+capacity_interval())
+    save(path,s)
+    summary=' | '.join(f"{gap}s: {v['ok']}/{STAGED_COUNT}" for gap,v in d['results'].items())
+    report(f"Staged capacity diagnostic stopped: {outcome} | {summary} | {d['sent']} total requests. Observed sample, not a guaranteed rate limit.")
+
+def capacity_staged_diagnostic(cloud,path,s):
+    """One bounded staged campaign; serial checks only inside launch waits."""
+    if not staged_enabled(s) or s.get('pending') or s.get('accepted') or s.get('success'):
+        return
+    if time.time()<s.get('oci_cooldown_until',0):
+        return
+    if time.time()<s.get('capacity_next_at',0) and s.get('capacity_error'):
+        return
+    if s.get('next_at',0)-time.time()<45 or STOP:
+        return
+    d=s.setdefault('capacity_staged_v1',{'stage':0,'sent':0,'results':{},'next_probe_at':0,'done':False,'inflight':False,'started_at':time.time()})
+    if d.get('inflight'):
+        staged_stop(path,s,'interrupted request; not repeating unknown outcome')
+        return
+    while not STOP and not d['done']:
+        if s['next_at']-time.time()<45: return
+        gap=STAGED_GAPS[d['stage']]
+        v=d['results'].setdefault(str(gap),{'ok':0,'seconds_sum':0.0,'min_seconds':None,'max_seconds':0.0})
+        due=d.get('next_probe_at',0)-time.time()
+        if due>0:
+            if s['next_at']-time.time()<45+due: return
+            wait(due)
+            if STOP: return
+        if s['next_at']-time.time()<45: return
+        # Count before the request; an uncertain crash never adds extra probes.
+        d['sent']+=1
+        d['inflight']=True
+        save(path,s)
+        try:
+            rows,elapsed=cloud.capacity()
+        except Exception as e:
+            status,msg=describe(e)
+            s['capacity_error']=str(status) if status else type(e).__name__
+            if classify(status,msg)=='rate':
+                delay=throttle_delay(e,120)
+                s['oci_cooldown_until']=max(s.get('oci_cooldown_until',0),time.time()+delay)
+                s['next_at']=max(s['next_at'],s['oci_cooldown_until'])
+                s['capacity_next_at']=max(s.get('capacity_next_at',0),s['oci_cooldown_until'])
+            staged_stop(path,s,f"HTTP {status}" if status else type(e).__name__,msg)
+            return
+        d['inflight']=False
+        if not rows:
+            staged_stop(path,s,'empty capacity response')
+            return
+        s['capacity_rows']=rows
+        s['capacity_checks']=s.get('capacity_checks',0)+1
+        s['capacity_error']=None
+        v['ok']+=1
+        v['seconds_sum']+=elapsed
+        v['min_seconds']=elapsed if v['min_seconds'] is None else min(v['min_seconds'],elapsed)
+        v['max_seconds']=max(v['max_seconds'],elapsed)
+        d['next_probe_at']=time.time()+gap
+        LOG.info('Staged diagnostic %ss | %s/%s | total %s/250 | %.2fs | %s',gap,v['ok'],STAGED_COUNT,d['sent'],elapsed,rows)
+        finished=v['ok']>=STAGED_COUNT
+        if finished:
+            d['stage']+=1
+            if d['stage']>=len(STAGED_GAPS):
+                staged_stop(path,s,'completed all stages')
+                return
+        save(path,s)
+        if any(row.get('status')=='AVAILABLE' for row in rows):
+            LOG.info('Capacity available during sample; normal launch cooldown remains in effect.')
+        if finished:
+            report(f"Capacity diagnostic {gap}s: {v['ok']}/{STAGED_COUNT} successful | avg {v['seconds_sum']/v['ok']:.2f}s | next stage {STAGED_GAPS[d['stage']]}s")
+        # A stage can span several cooldown windows; no parallel launch or probe.
+        if s['next_at']-time.time()<45: return
+
 def describe(e):
     if isinstance(e,oci.exceptions.ServiceError):
         return int(e.status),f'[{e.status} / {e.code}] {e.message} | request-id: {e.request_id}'
@@ -234,9 +317,12 @@ def record(s,path,i,p):
 
 def run(cloud,path,s):
     need_check=True; checked=0
-    report(f'Ophelia v8 SDK worker | attempts={s["attempts"]} | base={s["delay"]}s')
+    report(f'Ophelia v9 SDK worker | attempts={s["attempts"]} | base={s["delay"]}s')
     while not STOP:
-        capacity_diagnostic(cloud,path,s)
+        if os.getenv('CAPACITY_STAGED_DIAGNOSTIC','0')=='1':
+            capacity_staged_diagnostic(cloud,path,s)
+        else:
+            capacity_diagnostic(cloud,path,s)
         while not STOP and s.get('next_at',0)>time.time():
             wait(min(120,max(0,s['next_at']-time.time())))
             if not STOP and s['next_at']>time.time(): save(path,s)
@@ -285,11 +371,15 @@ def run(cloud,path,s):
             except Exception as e:
                 status,msg=describe(e); kind=classify(status,msg)
                 delay=retry(s,'rate' if kind=='rate' else 'preflight',random.randint(0,5))
-                if kind=='rate': delay=throttle_delay(e,delay)
+                if kind=='rate':
+                    delay=throttle_delay(e,delay)
+                    s['oci_cooldown_until']=time.time()+delay
+                    s['next_at']=s['oci_cooldown_until']
+                    staged_stop(path,s,'preflight API throttled',msg)
                 report(f'Preflight: {msg} | retry in {delay}s')
                 s['next_at']=time.time()+delay; save(path,s); need_check=True; continue
         # Report and launch serially, under the same durable worker lease.
-        if os.getenv('CAPACITY_REPORT_ENABLED','1')=='1' and not p and time.time()>=s.get('capacity_next_at',0):
+        if os.getenv('CAPACITY_REPORT_ENABLED','1')=='1' and not staged_enabled(s) and not p and time.time()>=s.get('capacity_next_at',0):
             s['capacity_next_at']=time.time()+capacity_interval()
             save(path,s)
             try:
@@ -313,7 +403,8 @@ def run(cloud,path,s):
                 if kind=='rate':
                     delay=throttle_delay(e,max(120,s.get('capacity_backoff',60)*2))
                     s['capacity_backoff']=delay
-                    s['capacity_next_at']=time.time()+delay
+                    s['oci_cooldown_until']=time.time()+delay
+                    s['capacity_next_at']=s['oci_cooldown_until']
                     s['next_at']=max(s.get('next_at',0),s['capacity_next_at'])
                     save(path,s)
                     report(f'Capacity API rate limited | {msg} | shared OCI cooldown {delay:.0f}s')
@@ -342,7 +433,10 @@ def run(cloud,path,s):
             delay=retry(s,kind,random.randint(0,5))
             if kind=='rate':
                 delay=throttle_delay(e,delay)
-                s['capacity_next_at']=max(s.get('capacity_next_at',0),time.time()+delay)
+                s['oci_cooldown_until']=time.time()+delay
+                s['next_at']=s['oci_cooldown_until']
+                s['capacity_next_at']=max(s.get('capacity_next_at',0),s['oci_cooldown_until'])
+                staged_stop(path,s,'launch API throttled',msg)
             ping=kind=='quota' and not s.get('quota_alerted')
             if ping: s['quota_alerted']=True
             report(('@everyone ' if ping else '')+f'{label} | {msg} | retry in {delay}s',ping)
