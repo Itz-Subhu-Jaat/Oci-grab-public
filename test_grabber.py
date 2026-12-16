@@ -1,6 +1,6 @@
 import json, tempfile, unittest
 from pathlib import Path
-from grabber import spec, classify, retry, save, Cloud
+from grabber import spec, classify, retry, save, Cloud, throttle_delay
 from unittest.mock import Mock
 import oci
 
@@ -37,4 +37,25 @@ class Tests(unittest.TestCase):
         self.assertEqual(args[0].shape_config.ocpus,1)
         self.assertEqual(kwargs['opc_retry_token'],'retry-token')
         self.assertIsInstance(kwargs['retry_strategy'],oci.retry.NoneRetryStrategy)
+    def test_capacity_report(self):
+        x=Cloud.__new__(Cloud); x.d=dict(availability_domain='AD',tenancy='tenant')
+        x.c=Mock()
+        row=Mock()
+        row.instance_shape_config.ocpus=1
+        row.instance_shape_config.memory_in_gbs=6
+        row.availability_status='OUT_OF_HOST_CAPACITY'
+        row.available_count=0
+        x.c.create_compute_capacity_report.return_value.data.shape_availabilities=[row]
+        rows,elapsed=x.capacity()
+        args,kwargs=x.c.create_compute_capacity_report.call_args
+        self.assertEqual([(a.instance_shape_config.ocpus,a.instance_shape_config.memory_in_gbs) for a in args[0].shape_availabilities],[(1,6),(2,12)])
+        self.assertEqual(rows,[dict(ocpus=1,ram=6,status='OUT_OF_HOST_CAPACITY',count=0)])
+        self.assertIsInstance(kwargs['retry_strategy'],oci.retry.NoneRetryStrategy)
+    def test_retry_after(self):
+        e=Mock(); e.headers={'Retry-After':'180'}
+        self.assertEqual(throttle_delay(e,120),180)
+        e.headers={'retry-after':'2'}
+        self.assertEqual(throttle_delay(e,120),120)
+        e.headers={}
+        self.assertEqual(throttle_delay(e,120),120)
 if __name__=='__main__': unittest.main()

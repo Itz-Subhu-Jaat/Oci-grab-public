@@ -26,6 +26,7 @@
 - Optional Discord notifications, including success when the instance reaches RUNNING.
 - Lightweight HTTP status endpoint, Docker image build and build-time unit tests.
 - Stops launching after success. No automatic volume or backup deletion.
+- OCI capacity reports check both A1 configurations in one API call, default interval 90 seconds (minimum 90), with counts in logs/status and Discord on changes or every 15 minutes. Reports do not guarantee allocation. HTTP 429 triggers shared cooldown, honoring Retry-After. Existing launch cadence remains separate; no aggressive rate-limit probing.
 
 ```mermaid
 flowchart LR
@@ -108,6 +109,8 @@ Copy [.env.example](.env.example) to a private `.env` file. Replace its empty va
 | `DISCORD_WEBHOOK` | No | Discord webhook URL |
 | `INITIAL_ATTEMPTS` | No | Initial counter for a new state, default 0 |
 | `INITIAL_DELAY` | No | Initial base retry seconds, default 90 (clamped 65–90) |
+| `CAPACITY_REPORT_ENABLED` | No | 1 (default) enables reports, 0 disables |
+| `CAPACITY_REPORT_INTERVAL` | No | Minimum interval in seconds, default 90 |
 | `PORT` | No | Set by hosting platform; local default 10000 |
 
 \* One private-key format is required. All secret values must stay in environment variables or a secret manager.

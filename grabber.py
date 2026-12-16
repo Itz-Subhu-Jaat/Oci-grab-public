@@ -1,6 +1,7 @@
 import base64, fcntl, json, logging, os, random, re, signal, time, uuid
 from pathlib import Path
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 import oci
@@ -39,6 +40,20 @@ def retry(s,kind,jitter):
         s['delay']=min(90,s['delay']+5)
         return 90+jitter
     return (max(120,s['delay']) if kind in ('quota','auth','attached','preflight') else s['delay'])+jitter
+
+def throttle_delay(error, fallback=120):
+    """Respect Retry-After (seconds or HTTP date); never shorten cooldown."""
+    headers={str(k).lower():v for k,v in (getattr(error,'headers',None) or {}).items()}
+    raw=headers.get('retry-after')
+    if raw is None: return fallback
+    try:
+        return max(fallback,float(raw))
+    except (ValueError,TypeError):
+        try: return max(fallback,parsedate_to_datetime(str(raw)).timestamp()-time.time())
+        except (ValueError,TypeError,OverflowError): return fallback
+
+def capacity_interval():
+    return max(90,int(os.getenv('CAPACITY_REPORT_INTERVAL','90')))
 
 def describe(e):
     if isinstance(e,oci.exceptions.ServiceError):
@@ -130,6 +145,27 @@ class Cloud:
                 return 'found',inst
             return 'busy',None
         return ('clear' if vol.lifecycle_state=='AVAILABLE' else 'busy'),None
+    def capacity(self):
+        m=oci.core.models
+        details=m.CreateComputeCapacityReportDetails(
+            compartment_id=self.d['tenancy'],
+            availability_domain=self.d['availability_domain'],
+            shape_availabilities=[
+                m.CreateCapacityReportShapeAvailabilityDetails(
+                    instance_shape='VM.Standard.A1.Flex',
+                    instance_shape_config=m.CapacityReportInstanceShapeConfig(ocpus=c,memory_in_gbs=c*6))
+                for c in (1,2)])
+        start=time.monotonic()
+        response=self.c.create_compute_capacity_report(details,retry_strategy=oci.retry.NoneRetryStrategy())
+        rows=[]
+        for item in response.data.shape_availabilities or []:
+            cfg=item.instance_shape_config
+            rows.append({'ocpus':cfg.ocpus if cfg else None,
+                         'ram':cfg.memory_in_gbs if cfg else None,
+                         'status':item.availability_status,
+                         'count':item.available_count})
+        return rows,round(time.monotonic()-start,2)
+
     def backup_count(self):
         return sum(b.lifecycle_state in ('AVAILABLE','CREATING','REQUEST_RECEIVED') for b in self.pages(self.b.list_boot_volume_backups,self.d['tenancy'],boot_volume_id=self.d['boot_volume']))
     def launch(self,p):
@@ -154,9 +190,11 @@ def record(s,path,i,p):
 
 def run(cloud,path,s):
     need_check=True; checked=0
-    report(f'Ophelia v7 SDK worker | attempts={s["attempts"]} | base={s["delay"]}s')
+    report(f'Ophelia v8 SDK worker | attempts={s["attempts"]} | base={s["delay"]}s')
     while not STOP:
-        wait(max(0,s.get('next_at',0)-time.time()))
+        while not STOP and s.get('next_at',0)>time.time():
+            wait(min(120,max(0,s['next_at']-time.time())))
+            if not STOP and s['next_at']>time.time(): save(path,s)
         if STOP: break
         if s.get('success'):
             x=s['success']
@@ -202,8 +240,41 @@ def run(cloud,path,s):
             except Exception as e:
                 status,msg=describe(e); kind=classify(status,msg)
                 delay=retry(s,'rate' if kind=='rate' else 'preflight',random.randint(0,5))
+                if kind=='rate': delay=throttle_delay(e,delay)
                 report(f'Preflight: {msg} | retry in {delay}s')
                 s['next_at']=time.time()+delay; save(path,s); need_check=True; continue
+        # Report and launch serially, under the same durable worker lease.
+        if os.getenv('CAPACITY_REPORT_ENABLED','1')=='1' and not p and time.time()>=s.get('capacity_next_at',0):
+            s['capacity_next_at']=time.time()+capacity_interval()
+            save(path,s)
+            try:
+                rows,elapsed=cloud.capacity()
+                summary=' | '.join(f'{x["ocpus"]} OCPU/{x["ram"]} GB: {x["status"]} (count={x["count"]})' for x in rows) or 'no shape results'
+                s['capacity_checks']=s.get('capacity_checks',0)+1
+                msg=f'Capacity #{s["capacity_checks"]} | {summary} | {elapsed}s'
+                changed=rows!=s.get('capacity_rows')
+                s['capacity_rows']=rows
+                s['capacity_error']=None
+                s['capacity_next_at']=time.time()+capacity_interval()
+                if changed or time.time()-s.get('capacity_notified_at',0)>=900:
+                    if report(msg): s['capacity_notified_at']=time.time()
+                else: LOG.info('%s',msg)
+                save(path,s)
+            except Exception as e:
+                status,msg=describe(e)
+                kind=classify(status,msg)
+                s['capacity_error']=str(status) if status else type(e).__name__
+                s['capacity_next_at']=time.time()+300
+                if kind=='rate':
+                    delay=throttle_delay(e,max(120,s.get('capacity_backoff',60)*2))
+                    s['capacity_backoff']=delay
+                    s['capacity_next_at']=time.time()+delay
+                    s['next_at']=max(s.get('next_at',0),s['capacity_next_at'])
+                    save(path,s)
+                    report(f'Capacity API rate limited | {msg} | shared OCI cooldown {delay:.0f}s')
+                    continue
+                report(f'Capacity API unavailable | {msg} | next report in 300s; existing launch cadence retained')
+                save(path,s)
         s['attempts']+=1; n=s['attempts']
         if not p:
             c,r=spec(n)
@@ -224,6 +295,9 @@ def run(cloud,path,s):
                 s.pop('pending',None)
             if kind in ('auth','attached'): need_check=True
             delay=retry(s,kind,random.randint(0,5))
+            if kind=='rate':
+                delay=throttle_delay(e,delay)
+                s['capacity_next_at']=max(s.get('capacity_next_at',0),time.time()+delay)
             ping=kind=='quota' and not s.get('quota_alerted')
             if ping: s['quota_alerted']=True
             report(('@everyone ' if ping else '')+f'{label} | {msg} | retry in {delay}s',ping)
