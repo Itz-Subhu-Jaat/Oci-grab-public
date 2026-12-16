@@ -462,9 +462,12 @@ def background_checkpoint(path,s):
 class NoticeQueue:
     def __init__(self):
         self.q=queue.Queue(maxsize=8)
+        self.closed=threading.Event()
         threading.Thread(target=self.work,daemon=True).start()
+    def close(self):
+        self.closed.set()
     def work(self):
-        while not STOP:
+        while not STOP and not self.closed.is_set():
             try: msg=self.q.get(timeout=1)
             except queue.Empty: continue
             try: report(msg)
@@ -485,6 +488,13 @@ def live_throttle(s,e):
     return pause
 
 def run_live(cloud,path,s):
+    notices=NoticeQueue()
+    try:
+        return _run_live(cloud,path,s,notices)
+    finally:
+        notices.close()
+
+def _run_live(cloud,path,s,notices):
     # Migrate existing state, preserving retry token, counters, accepted instance and cooldown.
     for k in ('capacity_diagnostic_result','capacity_diagnostic_done','capacity_staged_v1',
               'capacity_notified_at','capacity_backoff'):
@@ -495,7 +505,6 @@ def run_live(cloud,path,s):
     s['capacity_attempts']=max(s['capacity_checks'],int(s.get('capacity_attempts',0)))
     s['capacity_next_at']=max(s.get('oci_cooldown_until',0),s.get('capacity_next_at',0) if s.get('capacity_error') else 0)
     save(path,s)
-    notices=NoticeQueue()
     heartbeat=max(300,int(os.getenv('HEARTBEAT_INTERVAL','600')))
     notices.send(f'Ophelia v10 | launches={s["attempts"]} | capacity checks={s["capacity_checks"]} | poll gap={s["capacity_delay"]}s')
     checkpoint_at=time.monotonic()+60
@@ -558,7 +567,7 @@ def run_live(cloud,path,s):
         if p and now<s.get('next_at',0):
             wait(min(10,s['next_at']-now))
             continue
-        if need_check or p or time.monotonic()-checked>=1800:
+        if need_check or (p and time.monotonic()-checked>=60) or time.monotonic()-checked>=1800:
             try:
                 result,inst=cloud.inspect(p)
                 if result=='found':
