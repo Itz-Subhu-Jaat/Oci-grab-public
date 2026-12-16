@@ -98,6 +98,10 @@ class Tests(unittest.TestCase):
         self.assertTrue(s['capacity_staged_v1']['done'])
         self.assertEqual(s['capacity_staged_v1']['outcome'],'HTTP 429')
         self.assertEqual(s['next_at'],1180.0)
+    def test_live_default_gap(self):
+        import grabber
+        with patch.dict('os.environ',{},clear=True):
+            self.assertEqual(grabber.live_base(),0.5)
     def test_live_shape_selection(self):
         from grabber import available_spec
         self.assertIsNone(available_spec([dict(ocpus=1,ram=6,status='OUT_OF_HOST_CAPACITY',count=None)]))

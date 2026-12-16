@@ -446,7 +446,7 @@ def run_legacy(cloud,path,s):
 # Live monitoring: one sequential read at a time, separate launch cooldown.
 # A short diagnostic does not establish a sustained production quota.
 def live_base():
-    return max(0.5,float(os.getenv('CAPACITY_LIVE_DELAY','10')))
+    return max(0.5,float(os.getenv('CAPACITY_LIVE_DELAY','0.5')))
 
 def available_spec(rows):
     allowed={(1,6),(2,12)}
@@ -499,7 +499,13 @@ def _run_live(cloud,path,s,notices):
     for k in ('capacity_diagnostic_result','capacity_diagnostic_done','capacity_staged_v1',
               'capacity_notified_at','capacity_backoff'):
         s.pop(k,None)
-    s['capacity_delay']=max(live_base(),float(s.get('capacity_delay',live_base())))
+    # Apply the new default once, even if the previous release persisted 10s.
+    # Keep an active shared cooldown intact; future adaptive increases survive restarts.
+    if s.get('capacity_delay_revision')!=2:
+        s['capacity_delay']=live_base()
+        s['capacity_delay_revision']=2
+    else:
+        s['capacity_delay']=max(live_base(),float(s.get('capacity_delay',live_base())))
     s['delay']=max(90,s.get('delay',90))
     s['capacity_checks']=int(s.get('capacity_checks',0))
     s['capacity_attempts']=max(s['capacity_checks'],int(s.get('capacity_attempts',0)))
